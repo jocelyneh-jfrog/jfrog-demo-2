@@ -29,7 +29,7 @@
     "eventsource": "1.0.7",
     "express": "4.17.1",
     "express-fileupload": "1.1.6",
-    "express-jwt": "5.3.1",
+    "express-jwt": "^6.0.0",
     "follow-redirects": "1.5.0",
     "glob-parent": "3.1.0",
     "got": "8.3.2",
