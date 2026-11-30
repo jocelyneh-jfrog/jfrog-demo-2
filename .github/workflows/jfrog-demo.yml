@@ -53,14 +53,38 @@ jobs:
       # -----------------------------------------------------------------------
       # INSTALL DEPENDENCIES
       # -----------------------------------------------------------------------
-      - name: Install dependencies (resolved from Artifactory)
-        id: install
-        env:
-          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
+      - name: Configure npm to resolve from Artifactory
         run: |
           jf npmc --global=true \
             --repo-resolve "${{ env.NPM_REPO }}" \
             --server-id-resolve setup-jfrog-cli-server
+
+      # -----------------------------------------------------------------------
+      # CURATION GATE - BLOCKS THE PIPELINE BEFORE ANYTHING IS DOWNLOADED
+      # -----------------------------------------------------------------------
+      # Curation evaluates every direct and transitive dependency against the
+      # Curation policies on the remote repo. Any blocked package fails the run.
+      - name: Curation audit (fail on blocked packages)
+        id: curation-audit
+        env:
+          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
+        run: |
+          jf curation-audit --format table || true
+          RAW=$(jf curation-audit --format json 2>/dev/null | sed -n '/^\[/,$ p')
+          [ -z "$RAW" ] && RAW='[]'
+          echo "{\"blocked_packages\": ${RAW}}" > curation-audit.json
+          BLOCKED=$(jq '.blocked_packages | length' curation-audit.json)
+          echo "Blocked packages: ${BLOCKED}"
+          if [ "${BLOCKED}" -gt 0 ]; then
+            echo "::error::Curation blocked ${BLOCKED} package(s) - see table above"
+            jq -r '.blocked_packages[] | "  - \(.package_name // .name // "unknown")@\(.package_version // .version // "?")"' curation-audit.json || true
+            exit 1
+          fi
+
+      - name: Install dependencies (resolved from Artifactory)
+        env:
+          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
+        run: |
           jf npm cache clean --force
           rm -f package-lock.json
           jf npm install \
@@ -80,17 +104,14 @@ jobs:
           jf rt build-publish
 
       # -----------------------------------------------------------------------
-      # SECURITY GATES - RUN HERE, ENFORCED AT THE END
+      # SECURITY GATES - THESE BREAK THE PIPELINE
       # -----------------------------------------------------------------------
-      # These steps record their result but do not stop the job, so Docker,
-      # evidence and the JFrog job summary still complete. The final
-      # "Enforce security gates" step fails the build.
+      # Fail fast: the first gate that fails turns the run red and every
+      # later step (Docker push, attestation) is skipped.
       #
       # Xray build scan: exits non-zero (3) when the build violates an Xray
       # policy that has "Fail Build" enabled.
       - name: Xray build scan (fail on policy violation)
-        id: build-scan
-        continue-on-error: true
         run: |
           jf build-scan \
             "${{ env.BUILD_NAME }}" "${{ env.BUILD_NUMBER }}" \
@@ -99,8 +120,6 @@ jobs:
       # Source-level SCA + Contextual Analysis. Exits non-zero when
       # vulnerabilities are found (default behaviour, no --fail=false).
       - name: Xray audit with Contextual Analysis (fail on findings)
-        id: xray-audit
-        continue-on-error: true
         run: |
           jf audit \
             --npm \
@@ -119,21 +138,6 @@ jobs:
             > secrets-scan.json
           jq -e 'has("secrets")' secrets-scan.json >/dev/null
           echo "Secrets found: $(jq '.secrets | length' secrets-scan.json)"
-
-      # -----------------------------------------------------------------------
-      # CURATION AUDIT
-      # -----------------------------------------------------------------------
-      - name: Curation audit
-        id: curation-audit
-        continue-on-error: true
-        env:
-          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
-        run: |
-          jf curation-audit --format table 2>/dev/null || true
-          RAW=$(jf curation-audit --format json 2>/dev/null | sed -n '/^\[/,$ p')
-          [ -z "$RAW" ] && RAW='[]'
-          echo "{\"blocked_packages\": ${RAW}}" > curation-audit.json
-          echo "Blocked packages: $(jq '.blocked_packages | length' curation-audit.json)"
 
       # -----------------------------------------------------------------------
       # DOCKER BUILD + PUSH
@@ -217,45 +221,3 @@ jobs:
           path: |
             secrets-scan.json
             curation-audit.json
-
-      # -----------------------------------------------------------------------
-      # JOB SUMMARY (written by this workflow, independent of JFrog's own summary)
-      # -----------------------------------------------------------------------
-      - name: Write job summary
-        if: always()
-        run: |
-          icon() { case "$1" in success) echo "✅ Passed";; failure) echo "❌ Failed";; skipped) echo "⏭️ Skipped";; *) echo "➖ $1";; esac; }
-          SECRETS=$( [ -f secrets-scan.json ] && jq '.secrets | length' secrets-scan.json || echo "n/a" )
-          BLOCKED=$( [ -f curation-audit.json ] && jq '.blocked_packages | length' curation-audit.json || echo "n/a" )
-          {
-            echo "## 🐸 JFrog Security Demo Summary"
-            echo ""
-            echo "**Build:** \`${{ env.BUILD_NAME }}\` #${{ env.BUILD_NUMBER }}  "
-            echo "**Commit:** \`${GITHUB_SHA::7}\`"
-            echo ""
-            echo "| Stage | Result |"
-            echo "|-------|--------|"
-            echo "| Install from Artifactory | $(icon '${{ steps.install.outcome }}') |"
-            echo "| Xray build scan | $(icon '${{ steps.build-scan.outcome }}') |"
-            echo "| Xray audit (high+) | $(icon '${{ steps.xray-audit.outcome }}') |"
-            echo "| Secrets scan | $(icon '${{ steps.secrets-scan.outcome }}') — findings: ${SECRETS} |"
-            echo "| Curation audit | $(icon '${{ steps.curation-audit.outcome }}') — blocked packages: ${BLOCKED} |"
-            echo "| Docker push | $(icon '${{ steps.docker-push.outcome }}') |"
-            echo ""
-            echo "**Image:** \`${{ steps.docker-tag.outputs.tag }}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      # -----------------------------------------------------------------------
-      # ENFORCE GATES - FAILS THE BUILD AFTER ALL REPORTING IS DONE
-      # -----------------------------------------------------------------------
-      - name: Enforce security gates
-        if: always()
-        run: |
-          fail=0
-          if [ "${{ steps.build-scan.outcome }}" = "failure" ]; then
-            echo "::error::Xray build scan found policy violations"; fail=1
-          fi
-          if [ "${{ steps.xray-audit.outcome }}" = "failure" ]; then
-            echo "::error::Xray audit found high/critical vulnerabilities"; fail=1
-          fi
-          exit $fail
