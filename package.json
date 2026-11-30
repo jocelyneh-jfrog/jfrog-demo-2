@@ -33,7 +33,7 @@
     "follow-redirects": "1.5.0",
     "glob-parent": "3.1.0",
     "got": "8.3.2",
-    "growl": "1.9.2",
+    "growl": "^1.10.0",
     "handlebars": "^4.7.10",
     "helmet": "3.21.2",
     "hosted-git-info": "2.7.0",
