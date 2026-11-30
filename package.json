@@ -63,7 +63,7 @@
     "node-uuid": "1.4.7",
     "nth-check": "1.0.2",
     "path-parse": "1.0.6",
-    "postcss": "7.0.35",
+    "postcss": "^8.5.12",
     "qs": "6.2.0",
     "request": "2.85.0",
     "sanitize-html": "1.20.0",
