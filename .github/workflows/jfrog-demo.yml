@@ -53,8 +53,7 @@ jobs:
       # -----------------------------------------------------------------------
       # INSTALL DEPENDENCIES
       # -----------------------------------------------------------------------
-      - name: Install dependencies
-        continue-on-error: true
+      - name: Install dependencies (resolved from Artifactory)
         env:
           JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
         run: |
@@ -80,15 +79,25 @@ jobs:
           jf rt build-publish
 
       # -----------------------------------------------------------------------
-      # XRAY AUDIT - SCA + CONTEXTUAL ANALYSIS
+      # SECURITY GATES - THESE FAIL THE BUILD
       # -----------------------------------------------------------------------
-      - name: Xray audit with Contextual Analysis
+      # Xray build scan: exits non-zero (3) when the build violates an Xray
+      # policy that has "Fail Build" enabled. Later steps (Docker push,
+      # attestation) are skipped when this fails.
+      - name: Xray build scan (fail on policy violation)
+        run: |
+          jf build-scan \
+            "${{ env.BUILD_NAME }}" "${{ env.BUILD_NUMBER }}" \
+            --fail=true
+
+      # Source-level SCA + Contextual Analysis. Exits non-zero when
+      # vulnerabilities are found (default behaviour, no --fail=false).
+      - name: Xray audit with Contextual Analysis (fail on findings)
         run: |
           jf audit \
             --npm \
             --format=table \
-            --fail=false
-        continue-on-error: true
+            --min-severity=high
 
       # -----------------------------------------------------------------------
       # SECRETS DETECTION
