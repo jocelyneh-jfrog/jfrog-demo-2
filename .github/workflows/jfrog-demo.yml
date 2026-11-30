@@ -79,12 +79,17 @@ jobs:
           jf rt build-publish
 
       # -----------------------------------------------------------------------
-      # SECURITY GATES - THESE FAIL THE BUILD
+      # SECURITY GATES - RUN HERE, ENFORCED AT THE END
       # -----------------------------------------------------------------------
+      # These steps record their result but do not stop the job, so Docker,
+      # evidence and the JFrog job summary still complete. The final
+      # "Enforce security gates" step fails the build.
+      #
       # Xray build scan: exits non-zero (3) when the build violates an Xray
-      # policy that has "Fail Build" enabled. Later steps (Docker push,
-      # attestation) are skipped when this fails.
+      # policy that has "Fail Build" enabled.
       - name: Xray build scan (fail on policy violation)
+        id: build-scan
+        continue-on-error: true
         run: |
           jf build-scan \
             "${{ env.BUILD_NAME }}" "${{ env.BUILD_NUMBER }}" \
@@ -93,6 +98,8 @@ jobs:
       # Source-level SCA + Contextual Analysis. Exits non-zero when
       # vulnerabilities are found (default behaviour, no --fail=false).
       - name: Xray audit with Contextual Analysis (fail on findings)
+        id: xray-audit
+        continue-on-error: true
         run: |
           jf audit \
             --npm \
@@ -209,3 +216,18 @@ jobs:
           path: |
             secrets-scan.json
             curation-audit.json
+
+      # -----------------------------------------------------------------------
+      # ENFORCE GATES - FAILS THE BUILD AFTER ALL REPORTING IS DONE
+      # -----------------------------------------------------------------------
+      - name: Enforce security gates
+        if: always()
+        run: |
+          fail=0
+          if [ "${{ steps.build-scan.outcome }}" = "failure" ]; then
+            echo "::error::Xray build scan found policy violations"; fail=1
+          fi
+          if [ "${{ steps.xray-audit.outcome }}" = "failure" ]; then
+            echo "::error::Xray audit found high/critical vulnerabilities"; fail=1
+          fi
+          exit $fail
