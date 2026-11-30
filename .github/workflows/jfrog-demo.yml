@@ -82,6 +82,7 @@ jobs:
           fi
 
       - name: Install dependencies (resolved from Artifactory)
+        id: install
         env:
           JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
         run: |
@@ -112,6 +113,7 @@ jobs:
       # Xray build scan: exits non-zero (3) when the build violates an Xray
       # policy that has "Fail Build" enabled.
       - name: Xray build scan (fail on policy violation)
+        id: build-scan
         run: |
           jf build-scan \
             "${{ env.BUILD_NAME }}" "${{ env.BUILD_NUMBER }}" \
@@ -120,6 +122,7 @@ jobs:
       # Source-level SCA + Contextual Analysis. Exits non-zero when
       # vulnerabilities are found (default behaviour, no --fail=false).
       - name: Xray audit with Contextual Analysis (fail on findings)
+        id: xray-audit
         run: |
           jf audit \
             --npm \
@@ -221,3 +224,68 @@ jobs:
           path: |
             secrets-scan.json
             curation-audit.json
+
+      # -----------------------------------------------------------------------
+      # RUN SUMMARY (shows on the run's Summary page)
+      # -----------------------------------------------------------------------
+      - name: Write run summary
+        if: always()
+        run: |
+          st() { case "$1" in success) echo "✅ Passed";; failure) echo "❌ **Failed**";; skipped) echo "⏭️ Not reached";; cancelled) echo "🚫 Cancelled";; *) echo "—";; esac; }
+
+          BLOCKED=0
+          [ -f curation-audit.json ] && BLOCKED=$(jq '.blocked_packages | length' curation-audit.json 2>/dev/null || echo 0)
+
+          {
+            if [ "${{ job.status }}" = "failure" ]; then
+              echo "# 🚨 Pipeline broken"
+              echo ""
+              if [ "${{ steps.curation-audit.outcome }}" = "failure" ]; then
+                echo "> **Stopped by JFrog Curation.** ${BLOCKED} package(s) were blocked before anything was downloaded, so no code was built, scanned or shipped."
+              elif [ "${{ steps.install.outcome }}" = "failure" ]; then
+                echo "> **Stopped at dependency install.** Artifactory refused to serve one or more packages."
+              elif [ "${{ steps.build-scan.outcome }}" = "failure" ]; then
+                echo "> **Stopped by the Xray build scan.** The build violates an Xray policy."
+              elif [ "${{ steps.xray-audit.outcome }}" = "failure" ]; then
+                echo "> **Stopped by the Xray audit.** High or critical vulnerabilities were found."
+              else
+                echo "> The pipeline failed. See the job log for details."
+              fi
+            else
+              echo "# ✅ Pipeline passed"
+            fi
+            echo ""
+            echo "\`${{ env.BUILD_NAME }}\` · build #${{ env.BUILD_NUMBER }} · commit \`${GITHUB_SHA::7}\`"
+            echo ""
+            echo "## Pipeline stages"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|:--|:--|"
+            echo "| 🔒 Curation audit | $(st '${{ steps.curation-audit.outcome }}') |"
+            echo "| 📦 Install from Artifactory | $(st '${{ steps.install.outcome }}') |"
+            echo "| 🔎 Xray build scan | $(st '${{ steps.build-scan.outcome }}') |"
+            echo "| 🧪 Xray audit | $(st '${{ steps.xray-audit.outcome }}') |"
+            echo "| 🔑 Secrets scan | $(st '${{ steps.secrets-scan.outcome }}') |"
+            echo "| 🐳 Docker build and push | $(st '${{ steps.docker-push.outcome }}') |"
+
+            if [ "${BLOCKED}" -gt 0 ]; then
+              echo ""
+              echo "## 🔒 Blocked by Curation (${BLOCKED})"
+              echo ""
+              echo "| Package | Version | Why it was blocked |"
+              echo "|:--|:--|:--|"
+              jq -r '
+                def reason:
+                  ((.blocking_reasons // .policies // .blocked_reasons // []) as $r
+                   | if ($r|type)=="array" and ($r|length)>0
+                     then ([$r[] | (.policy_name // .policy // .reason // .condition // (.|tostring))] | unique | join(", "))
+                     else (.reason // .action // "Curation policy") end);
+                .blocked_packages[0:25][]
+                | "| `\(.package_name // .name // "unknown")` | \(.package_version // .version // "?") | \(reason) |"
+              ' curation-audit.json 2>/dev/null || true
+              if [ "${BLOCKED}" -gt 25 ]; then
+                echo ""
+                echo "_…and $((BLOCKED-25)) more. Full list is in the **all-scan-results** artifact._"
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
