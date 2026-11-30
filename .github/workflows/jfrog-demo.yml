@@ -1,211 +1,93 @@
-name: JFrog Security Demo Pipeline
-#demo pipeline
-on:
-  push:
-    branches: [ main ]
-  pull_request:
-    branches: [ main ]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  id-token: write
-  security-events: write
-  attestations: write
-
-env:
-  BUILD_NAME: jfrog-vulnerable-demo
-  BUILD_NUMBER: ${{ github.run_number }}
-  JF_URL: ${{ secrets.JF_URL }}
-  JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
-  NPM_REPO: demo-npm
-  DOCKER_REPO: demo-docker-local
-  IMAGE_NAME: jfrog-vulnerable-demo
-
-jobs:
-  security-pipeline:
-    name: "JFrog Security Demo Pipeline"
-    runs-on: ubuntu-latest
-    steps:
-
-      # -----------------------------------------------------------------------
-      # SETUP
-      # -----------------------------------------------------------------------
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - name: Setup JFrog CLI
-        uses: jfrog/setup-jfrog-cli@v4
-        env:
-          JF_URL: ${{ secrets.JF_URL }}
-          JF_ACCESS_TOKEN: ${{ secrets.JF_ACCESS_TOKEN }}
-
-      - name: Verify JFrog CLI
-        run: jf -v && jf rt ping
-
-      # -----------------------------------------------------------------------
-      # INSTALL DEPENDENCIES
-      # -----------------------------------------------------------------------
-      - name: Install dependencies (resolved from Artifactory)
-        env:
-          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
-        run: |
-          jf npmc --global=true \
-            --repo-resolve "${{ env.NPM_REPO }}" \
-            --server-id-resolve setup-jfrog-cli-server
-          jf npm cache clean --force
-          rm -f package-lock.json
-          jf npm install \
-            --build-name="${{ env.BUILD_NAME }}" \
-            --build-number="${{ env.BUILD_NUMBER }}" \
-            --module=npm-app
-
-      # -----------------------------------------------------------------------
-      # PUBLISH BUILD INFO
-      # -----------------------------------------------------------------------
-      - name: Publish build info
-        env:
-          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
-        run: |
-          jf rt build-collect-env
-          jf rt build-add-git
-          jf rt build-publish
-
-      # -----------------------------------------------------------------------
-      # SECURITY GATES - THESE FAIL THE BUILD
-      # -----------------------------------------------------------------------
-      # Xray build scan: exits non-zero (3) when the build violates an Xray
-      # policy that has "Fail Build" enabled. Later steps (Docker push,
-      # attestation) are skipped when this fails.
-      - name: Xray build scan (fail on policy violation)
-        run: |
-          jf build-scan \
-            "${{ env.BUILD_NAME }}" "${{ env.BUILD_NUMBER }}" \
-            --fail=true
-
-      # Source-level SCA + Contextual Analysis. Exits non-zero when
-      # vulnerabilities are found (default behaviour, no --fail=false).
-      - name: Xray audit with Contextual Analysis (fail on findings)
-        run: |
-          jf audit \
-            --npm \
-            --format=table \
-            --min-severity=high
-
-      # -----------------------------------------------------------------------
-      # SECRETS DETECTION
-      # -----------------------------------------------------------------------
-      - name: Secrets scan
-        id: secrets-scan
-        continue-on-error: true
-        run: |
-          jf audit --secrets --format simple-json 2>/dev/null | \
-            jq '{secrets: [.secrets[]? | {severity, ruleId, file, startLine, endLine, finding}], scansStatus: .scansStatus}' \
-            > secrets-scan.json
-          jq -e 'has("secrets")' secrets-scan.json >/dev/null
-          echo "Secrets found: $(jq '.secrets | length' secrets-scan.json)"
-
-      # -----------------------------------------------------------------------
-      # CURATION AUDIT
-      # -----------------------------------------------------------------------
-      - name: Curation audit
-        id: curation-audit
-        continue-on-error: true
-        env:
-          JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
-        run: |
-          jf curation-audit --format table 2>/dev/null || true
-          RAW=$(jf curation-audit --format json 2>/dev/null | sed -n '/^\[/,$ p')
-          [ -z "$RAW" ] && RAW='[]'
-          echo "{\"blocked_packages\": ${RAW}}" > curation-audit.json
-          echo "Blocked packages: $(jq '.blocked_packages | length' curation-audit.json)"
-
-      # -----------------------------------------------------------------------
-      # DOCKER BUILD + PUSH
-      # -----------------------------------------------------------------------
-      - name: Build Docker image tag
-        id: docker-tag
-        run: |
-          JF_HOST="${JF_URL#https://}"
-          JF_HOST="${JF_HOST#http://}"
-          JF_HOST="${JF_HOST%/}"
-          echo "tag=${JF_HOST}/${{ env.DOCKER_REPO }}/${{ env.IMAGE_NAME }}:${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
-
-      - name: Build and push Docker image
-        id: docker-push
-        run: |
-          jf docker build \
-            --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "org.opencontainers.image.source=${{ github.repositoryUrl }}" \
-            --label "build.name=${{ env.BUILD_NAME }}" \
-            --label "build.number=${{ env.BUILD_NUMBER }}" \
-            -t ${{ steps.docker-tag.outputs.tag }} .
-          jf docker push ${{ steps.docker-tag.outputs.tag }} \
-            --build-name="${{ env.BUILD_NAME }}" \
-            --build-number="${{ env.BUILD_NUMBER }}" \
-            --module=docker-image
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' ${{ steps.docker-tag.outputs.tag }} | grep -oE 'sha256:[a-f0-9]+')
-          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
-          IMAGE_PATH="${{ env.DOCKER_REPO }}/${{ env.IMAGE_NAME }}/${GITHUB_SHA::7}/manifest.json"
-          echo "manifest_path=${IMAGE_PATH}" >> "$GITHUB_OUTPUT"
-          echo "Docker image digest: ${DIGEST}"
-          echo "Docker manifest path: ${IMAGE_PATH}"
-
-      - name: Scan Docker image
-        run: jf docker scan ${{ steps.docker-tag.outputs.tag }} --vuln --fail=false
-        continue-on-error: true
-
-      # -----------------------------------------------------------------------
-      # EVIDENCE + ATTESTATION
-      # -----------------------------------------------------------------------
-      - name: Wait for Artifactory to index manifest
-        run: sleep 30
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-name: oci://${{ steps.docker-tag.outputs.tag }}
-          subject-digest: ${{ steps.docker-push.outputs.digest }}
-
-      - name: Upload secrets scan evidence
-        continue-on-error: true
-        if: steps.secrets-scan.outcome == 'success'
-        env:
-          JFROG_CLI_SIGNING_KEY: ${{ secrets.EVIDENCE_PRIVATE_KEY }}
-          JFROG_CLI_KEY_ALIAS: demo-signing-key
-        run: |
-          jf evd create \
-            --predicate secrets-scan.json \
-            --predicate-type "https://jfrog.com/evidence/secret-detection/v1" \
-            --subject-repo-path "${{ steps.docker-push.outputs.manifest_path }}"
-
-      - name: Upload curation audit evidence
-        continue-on-error: true
-        if: steps.curation-audit.outcome == 'success'
-        env:
-          JFROG_CLI_SIGNING_KEY: ${{ secrets.EVIDENCE_PRIVATE_KEY }}
-          JFROG_CLI_KEY_ALIAS: demo-signing-key
-        run: |
-          jf evd create \
-            --predicate curation-audit.json \
-            --predicate-type "https://jfrog.com/evidence/curation-audit/v1" \
-            --subject-repo-path "${{ steps.docker-push.outputs.manifest_path }}"
-
-      # -----------------------------------------------------------------------
-      # UPLOAD ARTIFACTS
-      # -----------------------------------------------------------------------
-      - name: Upload all scan results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: all-scan-results
-          path: |
-            secrets-scan.json
-            curation-audit.json
+{
+  "name": "jfrog-vulnerable-demo",
+  "version": "1.0.0",
+  "description": "Purposely vulnerable NPM project for JFrog security demo",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "echo 'Running tests...' && exit 0",
+    "db:migrate": "node scripts/db-migrate.js",
+    "deploy": "node scripts/deploy.js"
+  },
+  "dependencies": {
+    "adm-zip": "0.4.7",
+    "async": "2.6.0",
+    "axios": "0.21.1",
+    "bl": "1.2.2",
+    "bootstrap": "3.3.7",
+    "browserslist": "4.16.1",
+    "color-string": "1.5.3",
+    "cookiejar": "2.1.2",
+    "cross-spawn": "6.0.5",
+    "crypto-js": "3.1.9-1",
+    "debug": "2.6.8",
+    "decode-uri-component": "0.2.0",
+    "dns-packet": "1.3.1",
+    "dot-prop": "4.2.0",
+    "ejs": "2.6.1",
+    "elliptic": "6.5.3",
+    "eventsource": "1.0.7",
+    "express": "4.17.1",
+    "express-fileupload": "1.1.6",
+    "express-jwt": "5.3.1",
+    "follow-redirects": "1.5.0",
+    "glob-parent": "3.1.0",
+    "got": "8.3.2",
+    "growl": "1.9.2",
+    "handlebars": "^4.7.10",
+    "helmet": "3.21.2",
+    "hosted-git-info": "2.7.0",
+    "http-cache-semantics": "3.8.1",
+    "immer": "8.0.0",
+    "ini": "1.3.5",
+    "ip": "1.1.5",
+    "jquery": "1.9.1",
+    "js-yaml": "3.12.0",
+    "json5": "1.0.1",
+    "jsonwebtoken": "8.0.0",
+    "jsrsasign": "8.0.12",
+    "jszip": "3.6.0",
+    "lodash": "4.17.15",
+    "lodash.template": "4.4.0",
+    "log4js": "6.3.0",
+    "marked": "0.3.6",
+    "merge": "1.2.0",
+    "minimatch": "3.0.4",
+    "minimist": "1.2.0",
+    "moment": "2.18.0",
+    "mongoose": "^6.13.6",
+    "mysql": "2.16.0",
+    "node-fetch": "2.6.0",
+    "node-forge": "0.9.0",
+    "node-serialize": "0.0.4",
+    "node-uuid": "1.4.7",
+    "nth-check": "1.0.2",
+    "path-parse": "1.0.6",
+    "postcss": "7.0.35",
+    "qs": "6.2.0",
+    "request": "2.85.0",
+    "sanitize-html": "1.20.0",
+    "semver": "5.3.0",
+    "serialize-javascript": "1.7.0",
+    "shell-quote": "1.6.1",
+    "shelljs": "0.8.4",
+    "socket.io": "2.3.0",
+    "tar": "2.2.1",
+    "tough-cookie": "2.3.2",
+    "trim-newlines": "1.0.0",
+    "ua-parser-js": "0.7.28",
+    "underscore": "1.6.0",
+    "url-parse": "1.4.4",
+    "validator": "12.0.0",
+    "word-wrap": "1.2.3",
+    "ws": "5.1.1",
+    "xml2js": "0.4.19",
+    "xmlhttprequest": "1.8.0",
+    "y18n": "4.0.0",
+    "yargs-parser": "13.1.1"
+  },
+  "devDependencies": {
+    "mocha": "5.2.0",
+    "nodemon": "1.18.0"
+  }
+}
