@@ -54,6 +54,7 @@ jobs:
       # INSTALL DEPENDENCIES
       # -----------------------------------------------------------------------
       - name: Install dependencies (resolved from Artifactory)
+        id: install
         env:
           JFROG_CLI_COMMAND_SUMMARY_OUTPUT_DIR: ""
         run: |
@@ -216,6 +217,33 @@ jobs:
           path: |
             secrets-scan.json
             curation-audit.json
+
+      # -----------------------------------------------------------------------
+      # JOB SUMMARY (written by this workflow, independent of JFrog's own summary)
+      # -----------------------------------------------------------------------
+      - name: Write job summary
+        if: always()
+        run: |
+          icon() { case "$1" in success) echo "✅ Passed";; failure) echo "❌ Failed";; skipped) echo "⏭️ Skipped";; *) echo "➖ $1";; esac; }
+          SECRETS=$( [ -f secrets-scan.json ] && jq '.secrets | length' secrets-scan.json || echo "n/a" )
+          BLOCKED=$( [ -f curation-audit.json ] && jq '.blocked_packages | length' curation-audit.json || echo "n/a" )
+          {
+            echo "## 🐸 JFrog Security Demo Summary"
+            echo ""
+            echo "**Build:** \`${{ env.BUILD_NAME }}\` #${{ env.BUILD_NUMBER }}  "
+            echo "**Commit:** \`${GITHUB_SHA::7}\`"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|-------|--------|"
+            echo "| Install from Artifactory | $(icon '${{ steps.install.outcome }}') |"
+            echo "| Xray build scan | $(icon '${{ steps.build-scan.outcome }}') |"
+            echo "| Xray audit (high+) | $(icon '${{ steps.xray-audit.outcome }}') |"
+            echo "| Secrets scan | $(icon '${{ steps.secrets-scan.outcome }}') — findings: ${SECRETS} |"
+            echo "| Curation audit | $(icon '${{ steps.curation-audit.outcome }}') — blocked packages: ${BLOCKED} |"
+            echo "| Docker push | $(icon '${{ steps.docker-push.outcome }}') |"
+            echo ""
+            echo "**Image:** \`${{ steps.docker-tag.outputs.tag }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # -----------------------------------------------------------------------
       # ENFORCE GATES - FAILS THE BUILD AFTER ALL REPORTING IS DONE
